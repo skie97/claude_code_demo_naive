@@ -41,6 +41,44 @@ const REQUIREMENTS: ReadonlyArray<Omit<Requirement, "id">> = [
   },
 ];
 
+/**
+ * Personas engineered to exhibit grace-period and partial-credit behaviour
+ * against the "Night Landing Currency" requirement (3 night landings in 90
+ * days). `daysAgo` values are chosen with several days of margin around every
+ * grace / maturation boundary so the scenarios are stable regardless of the
+ * exact moment the seed runs. See verify.ps1 for the assertions.
+ */
+const NIGHT_LANDING = "night_landing";
+
+interface EngineeredPersona {
+  readonly name: string;
+  readonly daysAgo: readonly number[];
+  readonly note: string;
+}
+
+const ENGINEERED_PERSONAS: readonly EngineeredPersona[] = [
+  {
+    name: "Grace Greg",
+    daysAgo: [97, 96, 95],
+    note: "lapsed ~7 days ago; in_grace now, was current 10 days ago",
+  },
+  {
+    name: "Restored Rita",
+    daysAgo: [110, 70, 69, 8, 6],
+    note: "restored during grace; in_grace ~12 days ago, current now carrying two partial-credit events",
+  },
+  {
+    name: "Mature Max",
+    daysAgo: [135, 80, 79, 40],
+    note: "restoration event matured to full credit; current now, in_grace 20 days ago",
+  },
+  {
+    name: "Lapsed Larry",
+    daysAgo: [202, 201, 200],
+    note: "qualified long ago; fully lapsed now",
+  },
+];
+
 /** Deterministic PRNG (mulberry32) so seeding is reproducible. */
 function createRng(seed: number): () => number {
   let state = seed;
@@ -130,10 +168,39 @@ function seed(): void {
     }
   }
 
+  eventCount += seedEngineeredPersonas(container, now);
+
+  const totalPersons = persons.length + ENGINEERED_PERSONAS.length;
   console.log(
-    `Seeded ${persons.length} persons, ${requirements.length} requirements, ${eventCount} events.`,
+    `Seeded ${totalPersons} persons, ${requirements.length} requirements, ${eventCount} events.`,
   );
   db.close();
+}
+
+/**
+ * Adds the engineered grace/partial-credit personas. Their events are pinned
+ * to noon UTC (no random jitter) so the scenarios stay clear of boundaries.
+ * Returns the number of events created.
+ */
+function seedEngineeredPersonas(
+  container: ReturnType<typeof createContainer>,
+  now: Date,
+): number {
+  let count = 0;
+  for (const persona of ENGINEERED_PERSONAS) {
+    const person = container.persons.create(persona.name);
+    for (const daysAgo of persona.daysAgo) {
+      const timestamp = subDays(now, daysAgo);
+      timestamp.setUTCHours(12, 0, 0, 0);
+      container.events.create({
+        personId: person.id,
+        eventType: NIGHT_LANDING,
+        timestamp: timestamp.toISOString(),
+      });
+      count += 1;
+    }
+  }
+  return count;
 }
 
 seed();

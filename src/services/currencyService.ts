@@ -1,18 +1,20 @@
 /**
- * Currency calculation — the heart of the system.
- *
- * A person is "current" against a requirement when at least `requiredCount`
- * qualifying events fall within the recency window ending at `asOf`. Currency
- * expires when the oldest of those most-recent qualifying events drops out of
- * the window, i.e. its timestamp plus the window length.
+ * Currency service — orchestrates data access and the pure currency
+ * calculation. Status may be "current", "in_grace", or "lapsed"; see
+ * currencyCalculator for the grace-period and partial-credit model.
  */
 
-import { addDays, isBefore, parseISO, subDays } from "date-fns";
+import { parseISO } from "date-fns";
 import type { EventRepository } from "../models/eventRepository.js";
 import type { PersonRepository } from "../models/personRepository.js";
 import type { RequirementRepository } from "../models/requirementRepository.js";
 import type { CurrencyResult, Requirement, RosterEntry } from "../models/types.js";
 import { NotFoundError } from "../utils/errors.js";
+import {
+  evaluateCurrency,
+  type CalcEvent,
+  type RequirementParams,
+} from "./currencyCalculator.js";
 
 export class CurrencyService {
   constructor(
@@ -60,37 +62,26 @@ export class CurrencyService {
     requirement: Requirement,
     asOf: string,
   ): CurrencyResult {
-    const { qualifyingEventTypes, requiredCount, recencyWindowDays } =
-      requirement;
+    // findQualifying returns most-recent-first; the calculator wants oldest-first.
+    const events: CalcEvent[] = this.events
+      .findQualifying(personId, requirement.qualifyingEventTypes, asOf)
+      .map((event) => ({ id: event.id, time: parseISO(event.timestamp) }))
+      .reverse();
 
-    // Most-recent-first; only events at or before asOf are considered.
-    const qualifying = this.events.findQualifying(
-      personId,
-      qualifyingEventTypes,
-      asOf,
-    );
+    const params: RequirementParams = {
+      requiredCount: requirement.requiredCount,
+      recencyWindowDays: requirement.recencyWindowDays,
+    };
 
-    if (qualifying.length < requiredCount) {
-      return { status: "lapsed", expiresOn: null };
-    }
-
-    // The oldest of the N most-recent qualifying events governs currency.
-    const governingEvent = qualifying[requiredCount - 1];
-    const windowStart = subDays(parseISO(asOf), recencyWindowDays);
-
-    if (isBefore(parseISO(governingEvent.timestamp), windowStart)) {
-      return { status: "lapsed", expiresOn: null };
-    }
-
-    const expiresOn = addDays(
-      parseISO(governingEvent.timestamp),
-      recencyWindowDays,
-    );
-    return { status: "current", expiresOn: expiresOn.toISOString() };
+    const result = evaluateCurrency(events, params, parseISO(asOf));
+    return {
+      status: result.status,
+      expiresOn: result.expiresOn ? result.expiresOn.toISOString() : null,
+    };
   }
 }
 
-/** Lapsed entries (null expiry) sort last; otherwise ascending by expiry. */
+/** Entries with no expiry (in_grace, lapsed) sort last; otherwise by expiry ascending. */
 function compareByExpiry(a: RosterEntry, b: RosterEntry): number {
   if (a.expiresOn === null && b.expiresOn === null) return 0;
   if (a.expiresOn === null) return 1;

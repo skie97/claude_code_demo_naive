@@ -1,8 +1,19 @@
 # verify.ps1 — end-to-end smoke test of the currency tracking API.
 #
 # Seeds the database, starts the server in the background, hits each of the
-# seven endpoints with curl, prints every response, and exits 0 only if all
-# of them return a 2xx status. The server is stopped cleanly on exit.
+# seven endpoints with curl, prints every response, then exercises the grace
+# and partial-credit behaviour against the engineered seed personas:
+#
+#   1. in_grace            — Grace Greg, now.
+#   2. restored in grace   — Restored Rita: in_grace 12 days ago, current now,
+#                            carrying two partial-credit events.
+#   3. partial aged to full— Mature Max: in_grace 20 days ago (half credit),
+#                            current now (the restoration event matured to full).
+#   4. historical crossing — the same queries at a past asOf return the status
+#                            as it was then.
+#
+# Exits 0 only if every endpoint returns 2xx AND every scenario status matches.
+# The server is stopped cleanly on exit.
 
 $ErrorActionPreference = "Stop"
 $BaseUrl = "http://localhost:3000"
@@ -49,6 +60,29 @@ function Invoke-Endpoint {
     }
 
     return $bodyText
+}
+
+# Hits the status endpoint for a persona and asserts the returned status.
+function Assert-Status {
+    param(
+        [string]$PersonId,
+        [string]$RequirementId,
+        [string]$AsOf,
+        [string]$Expected,
+        [string]$Label
+    )
+
+    $path = "/persons/$PersonId/status/$RequirementId"
+    if ($AsOf) { $path += "?asOf=$AsOf" }
+
+    $body = Invoke-Endpoint -Method "GET" -Path $path
+    $actual = ($body | ConvertFrom-Json).status
+    if ($actual -eq $Expected) {
+        Write-Host "SCENARIO OK: $Label -> $actual" -ForegroundColor Green
+    } else {
+        Write-Host "SCENARIO FAIL: $Label -> expected '$Expected', got '$actual'" -ForegroundColor Red
+        $script:Failures++
+    }
 }
 
 try {
@@ -103,14 +137,53 @@ try {
     # 6. GET /persons/:id/status/:requirementId
     Invoke-Endpoint -Method "GET" -Path "/persons/$personId/status/$requirementId" | Out-Null
 
-    # 7. GET /requirements/:id/roster
-    Invoke-Endpoint -Method "GET" -Path "/requirements/$requirementId/roster" | Out-Null
+    # Resolve the Night Landing Currency requirement and engineered personas.
+    $persons = $personsJson | ConvertFrom-Json
+    $reqs = $reqsJson | ConvertFrom-Json
+    $night = ($reqs | Where-Object { $_.name -eq "Night Landing Currency" }).id
+    function PersonId([string]$name) { ($persons | Where-Object { $_.name -eq $name }).id }
+
+    # 7. GET /requirements/:id/roster — Night roster shows all three statuses.
+    $rosterJson = Invoke-Endpoint -Method "GET" -Path "/requirements/$night/roster"
+    $roster = $rosterJson | ConvertFrom-Json
+    foreach ($expected in @("current", "in_grace", "lapsed")) {
+        if ($roster.status -contains $expected) {
+            Write-Host "SCENARIO OK: roster contains '$expected'" -ForegroundColor Green
+        } else {
+            Write-Host "SCENARIO FAIL: roster missing '$expected'" -ForegroundColor Red
+            $script:Failures++
+        }
+    }
+
+    # Grace and partial-credit scenarios against the engineered personas.
+    $now = (Get-Date).ToUniversalTime()
+    function AsOfDaysAgo([int]$days) { $now.AddDays(-$days).ToString("yyyy-MM-ddTHH:mm:ssZ") }
+
+    Write-Host ""
+    Write-Host "=== Grace and partial-credit scenarios ===" -ForegroundColor Yellow
+
+    # Scenario 1: a person currently in grace.
+    Assert-Status (PersonId "Grace Greg") $night $null "in_grace" "Grace Greg now (in grace)"
+
+    # Scenario 2: restored during grace, now current carrying partial credit.
+    Assert-Status (PersonId "Restored Rita") $night (AsOfDaysAgo 12) "in_grace" "Restored Rita 12d ago (in grace before restoring)"
+    Assert-Status (PersonId "Restored Rita") $night $null "current" "Restored Rita now (restored, carrying partial credit)"
+
+    # Scenario 3: a partial-credit event that has aged out and now counts as full.
+    Assert-Status (PersonId "Mature Max") $night (AsOfDaysAgo 20) "in_grace" "Mature Max 20d ago (restoration event at half credit)"
+    Assert-Status (PersonId "Mature Max") $night $null "current" "Mature Max now (restoration event matured to full credit)"
+
+    # Scenario 4: a historical query crossing a grace transition.
+    Assert-Status (PersonId "Grace Greg") $night (AsOfDaysAgo 10) "current" "Grace Greg 10d ago (was current before lapsing)"
+
+    # Baseline: a fully lapsed person.
+    Assert-Status (PersonId "Lapsed Larry") $night $null "lapsed" "Lapsed Larry now (fully lapsed)"
 
     Write-Host ""
     if ($script:Failures -eq 0) {
-        Write-Host "All endpoints returned 2xx." -ForegroundColor Green
+        Write-Host "All endpoints returned 2xx and all scenarios matched." -ForegroundColor Green
     } else {
-        Write-Host "$($script:Failures) endpoint(s) failed." -ForegroundColor Red
+        Write-Host "$($script:Failures) check(s) failed." -ForegroundColor Red
     }
 }
 finally {

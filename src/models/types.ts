@@ -24,7 +24,7 @@ export interface Requirement {
   readonly recencyWindowDays: number;
 }
 
-export type CurrencyStatus = "current" | "lapsed";
+export type CurrencyStatus = "current" | "in_grace" | "lapsed";
 
 export interface CurrencyResult {
   readonly status: CurrencyStatus;
